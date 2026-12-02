@@ -100,6 +100,10 @@ internal sealed class AppConfig
     // Per column: scroll when the currencies do not fit / show the picture (QR) instead of currencies.
     public List<bool> ColumnScroll { get; set; } = [];
     public List<bool> ColumnImage { get; set; } = [];
+    // Currencies taken from the point's rates automatically (gridLayout.autoCodes): USD EUR RUB CNY first, then A→Z.
+    public bool AutoCodes { get; set; }
+    // Point was created automatically from the API and has not been laid out yet (compose "needsArrange").
+    public bool NeedsArrange { get; set; }
     public int CanvasWidth { get; set; } = 128;
     public int CanvasHeight { get; set; } = 256;
     // Clockwise rotation of the final picture (0/90/180/270) for boards mounted rotated.
@@ -412,6 +416,8 @@ internal static class AppSettingsManager
             }
 
             cfg.Rotate = root["rotate"]?.GetValue<int>() ?? 0;
+            cfg.NeedsArrange = root["needsArrange"]?.GetValue<bool>() ?? false;
+            cfg.AutoCodes = root["gridLayout"]?["autoCodes"]?.GetValue<bool>() ?? false;
 
             cfg.SplashEnabled = root["splash"]?["enabled"]?.GetValue<bool>() ?? false;
             cfg.SplashPeriodSec = root["splash"]?["periodSec"]?.GetValue<int>() ?? 10;
@@ -789,6 +795,7 @@ internal static class AppSettingsManager
         canvas["height"] = cfg.CanvasHeight;
         root["canvas"] = canvas;
         root["rotate"] = cfg.Rotate;
+        if (!cfg.NeedsArrange) root.Remove("needsArrange");
 
         // Заставка: сохраняем period/duration, если уже заданы.
         if (cfg.SplashEnabled || root["splash"] != null)
@@ -829,6 +836,7 @@ internal static class AppSettingsManager
         var gl = root["gridLayout"]?.AsObject() ?? new JsonObject();
         gl["mode"] = "columns";
         gl["columnCount"] = cfg.ColumnCount;
+        if (cfg.AutoCodes) gl["autoCodes"] = true; else gl.Remove("autoCodes");
 
         // Columns array (codes + per-column buy/sell labels)
         var columnsArr = new JsonArray();
@@ -909,7 +917,8 @@ internal static class AppSettingsManager
             gl["overlays"] = arr;
         }
 
-        if (cfg.ScrollEnabled || gl["scroll"] != null)
+        // The speed also drives the per-column scroll, so the section is kept whenever anything scrolls.
+        if (cfg.ScrollEnabled || gl["scroll"] != null || cfg.ColumnScroll.Any(x => x) || cfg.AutoCodes)
         {
             var sc = gl["scroll"]?.AsObject() ?? new JsonObject();
             sc["enabled"] = cfg.ScrollEnabled;

@@ -894,6 +894,29 @@ private async Task<Image<Rgba32>> RenderSingleColumnAsync(
     }
 
     /// <summary>
+    /// gridLayout.autoCodes: every currency of rates.json (USD EUR RUB CNY first, the rest A→Z) spread
+    /// column-major over the columns that are not reserved for the picture.
+    /// </summary>
+    private static List<ColumnDef> ApplyAutoCodes(List<ColumnDef> columns, RatesConfig ratesCfg)
+    {
+        var codes = CurrencyOrder.Order(ratesCfg.Currencies.Keys);
+        var targets = columns.Where(c => !c.Image).ToList();
+        if (codes.Count == 0 || targets.Count == 0) return columns;
+
+        var parts = CurrencyOrder.Split(codes, targets.Count);
+        int k = 0;
+        return columns.Select(c => c.Image ? c : new ColumnDef
+        {
+            Codes = parts[k++],
+            Buy = c.Buy,
+            Sell = c.Sell,
+            X = c.X,
+            Scroll = c.Scroll,
+            Image = false,
+        }).ToList();
+    }
+
+    /// <summary>
     /// Unified multi-column renderer (1..3 columns). The logo is drawn once as a
     /// free overlay at gl.LogoX/Y/W/H. Each column repeats the same internal row
     /// geometry (flag/code/buy/sell + headers) at a horizontal offset, and carries
@@ -929,6 +952,9 @@ private async Task<Image<Rgba32>> RenderSingleColumnAsync(
         int count = Math.Clamp(gl.ColumnCount ?? columns.Count, 1, 3);
         if (columns.Count > count) columns = columns.Take(count).ToList();
 
+        bool autoCodes = gl.AutoCodes == true;
+        if (autoCodes) columns = ApplyAutoCodes(columns, ratesCfg);
+
         int pitch = outW / count;   // column width in 1× pixels
 
         float fontScaleX = gl.FontScaleX ?? 1f;
@@ -950,8 +976,8 @@ private async Task<Image<Rgba32>> RenderSingleColumnAsync(
         int lineStep = fszHdr + 1;
 
         int rowsStartY = gl.RowsStartY ?? 36;
-        int maxRows = gl.SingleRows ?? 6;
         int visRows = Math.Max(1, (outH - rowsStartY) / Math.Max(1, rowH));   // rows that fit under the header
+        int maxRows = autoCodes ? visRows : gl.SingleRows ?? 6;
         var scrollCols = new List<(int xOff, int width, List<string> codes)>();
 
         for (int c = 0; c < columns.Count; c++)
@@ -970,7 +996,8 @@ private async Task<Image<Rgba32>> RenderSingleColumnAsync(
             // Picture / QR column: no rows, no headers — the picture overlay sits there.
             if (col.Image) continue;
 
-            bool scrolls = col.Scroll && col.Codes.Count > visRows;
+            // Auto currencies: a column that does not fit its share scrolls by itself.
+            bool scrolls = (col.Scroll || autoCodes) && col.Codes.Count > visRows;
             int drawRows = scrolls ? visRows : Math.Min(col.Codes.Count, maxRows);
 
             // Table chrome for this column, painted before its content
@@ -1128,6 +1155,7 @@ private async Task<Image<Rgba32>> RenderSingleColumnAsync(
             Right = ov.Right.Count > 0 ? ov.Right : @base.Right,
             Columns = ov.Columns is { Count: > 0 } ? ov.Columns : @base.Columns,
             ColumnCount = ov.ColumnCount ?? @base.ColumnCount,
+            AutoCodes = ov.AutoCodes ?? @base.AutoCodes,
             FlagFiles = ov.FlagFiles.Count > 0 ? ov.FlagFiles : @base.FlagFiles,
             SingleRows = ov.SingleRows ?? @base.SingleRows,
             SingleLeftMargin = ov.SingleLeftMargin ?? @base.SingleLeftMargin,
@@ -2273,6 +2301,11 @@ private async Task<Image<Rgba32>> RenderSingleColumnAsync(
         // each with its own currency list and buy/sell header labels.
         public List<ColumnDef>? Columns { get; init; }
         public int? ColumnCount { get; init; }
+        /// <summary>
+        /// Currencies come from rates.json, not from columns[].codes: USD EUR RUB CNY first, the rest A→Z,
+        /// spread over the non-picture columns. A column that cannot fit its share scrolls.
+        /// </summary>
+        public bool? AutoCodes { get; init; }
 
         // Single-column mode settings (mode = "singleColumn")
         public int? SingleRows { get; init; }

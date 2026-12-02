@@ -40,6 +40,9 @@ internal sealed class SettingsForm : Form
     private Label _lblImageFile = null!;
     private CheckBox _chkScroll = null!, _chkSplash = null!;
     private TextBox _txtScrollPinned = null!;
+    private Label _lblScrollInfo = null!;
+    private CheckBox _chkAutoCodes = null!;
+    private bool _pointSyncRunning, _pendingArrange;
     private NumericStepper _numScrollSpeed = null!, _numSplashPeriod = null!, _numSplashDuration = null!;
 
     // Tab: Дизайн
@@ -128,6 +131,12 @@ internal sealed class SettingsForm : Form
         PopulateForm();
         AttachChangeTracking(this);
         _changeTrackingAttached = true;
+        VisibleChanged += (_, _) =>
+        {
+            if (!Visible) return;
+            _ = SyncPointsAsync();
+            if (_pendingArrange) BeginInvoke(RunPendingArrange);
+        };
     }
 
     private void InitializeComponent()
@@ -365,7 +374,19 @@ internal sealed class SettingsForm : Form
 
         var lblTarget = new Label { Text = "Добавить в колонку:", AutoSize = true, Location = new Point(184, 13) };
         _cmbAddTarget = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 64, Location = new Point(314, 10) };
-        strip.Controls.AddRange([lblCols, _numColumnCount, lblTarget, _cmbAddTarget]);
+        _chkAutoCodes = new CheckBox
+        {
+            Text = "Авто: все валюты точки (USD EUR RUB CNY — первые)",
+            AutoSize = true,
+            Location = new Point(396, 12),
+            ForeColor = UITheme.Accent,
+        };
+        _chkAutoCodes.CheckedChanged += (_, _) => OnAutoCodesToggled();
+        new ToolTip().SetToolTip(_chkAutoCodes,
+            "Валюты берутся из курсов точки: USD, EUR, RUB, CNY первыми, дальше по алфавиту.\n" +
+            "Новая валюта в API появится на табло сама. Если валюты не влезают — колонка прокручивается.\n" +
+            "Ручная правка списка выключает «Авто».");
+        strip.Controls.AddRange([lblCols, _numColumnCount, lblTarget, _cmbAddTarget, _chkAutoCodes]);
 
         // All currencies panel (left side)
         var grpAll = new CardBox { Text = "Все доступные", Dock = DockStyle.Left, Width = 230 };
@@ -421,7 +442,8 @@ internal sealed class SettingsForm : Form
             grp.Controls.Add(pnlOpts);
             _chkColScroll[idx] = chkScroll;
             _chkColImage[idx] = chkImg;
-            chkScroll.CheckedChanged += (_, _) => { if (!_suppressSync && !_populatingForm) { MarkDirty(); ScheduleLivePreview(); } };
+            chkScroll.CheckedChanged += (_, _) => { UpdateScrollInfo(); if (!_suppressSync && !_populatingForm) { MarkDirty(); ScheduleLivePreview(); } };
+            new ToolTip().SetToolTip(chkScroll, "Если валют больше, чем помещается строк, колонка листается по кругу (GIF). Скорость — «Дизайн → Прокрутка валют».");
             chkImg.CheckedChanged += (_, _) => OnColumnImageToggled(idx);
             _lstColumns[idx] = lst;
             _grpColumns[idx] = grp;
@@ -470,7 +492,7 @@ internal sealed class SettingsForm : Form
                 lst.Items.Add(item);
                 added = true;
             }
-            if (added) MarkDirty();
+            if (added) { TurnOffAutoCodes(); MarkDirty(); UpdateScrollInfo(); }
         }
 
         btnAdd.Click += (_, _) => AddSelected();
@@ -510,6 +532,9 @@ internal sealed class SettingsForm : Form
 
         // Column-X numerics follow the active column count too.
         ApplyColManualEnabled();
+
+        if (!_suppressSync && !_populatingForm && _chkAutoCodes is { Checked: true }) FillAutoCodes();
+        UpdateScrollInfo();
     }
 
     // ─── Tab: Заголовки ───────────────────────────────────────────────────────
@@ -584,6 +609,7 @@ internal sealed class SettingsForm : Form
         lst.Items.RemoveAt(idx);
         lst.Items.Insert(newIdx, item);
         lst.SelectedIndex = newIdx;
+        TurnOffAutoCodes();
         MarkDirty();
     }
 
@@ -596,7 +622,7 @@ internal sealed class SettingsForm : Form
                 lst.Items.Remove(item);
                 removed = true;
             }
-        if (removed) MarkDirty();
+        if (removed) { TurnOffAutoCodes(); MarkDirty(); UpdateScrollInfo(); }
     }
 
     // ─── Tab: Табло ───────────────────────────────────────────────────────────
@@ -1003,21 +1029,39 @@ internal sealed class SettingsForm : Form
             chk.CheckedChanged += (_, _) => OnDesignNumericChanged();
         grpImage.Controls.Add(imgG);
 
-        // ── Прокрутка остальных валют (GIF) ───────────────────────────────────
+        // ── Прокрутка валют (GIF) ─────────────────────────────────────────────
+        // One speed for every kind of scroll; what scrolls right now is spelled out per column below.
         var grpScroll = NumCard("Прокрутка валют");
         var scrollG = NumGrid(); scrollG.Dock = DockStyle.Top;
-        _chkScroll = new CheckBox { Text = "Прокрутка остальных валют (GIF)", AutoSize = true, Margin = new Padding(3, 3, 3, 6) };
-        _chkScroll.CheckedChanged += (_, _) => OnDesignNumericChanged();
-        scrollG.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        scrollG.Controls.Add(_chkScroll, 0, scrollG.RowCount);
-        scrollG.SetColumnSpan(_chkScroll, 2);
-        scrollG.RowCount++;
-        _txtScrollPinned = new TextBox { Width = 150 };
-        _txtScrollPinned.TextChanged += (_, _) => OnDesignNumericChanged();
+        void AddScrollWide(Control c)
+        {
+            scrollG.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            scrollG.Controls.Add(c, 0, scrollG.RowCount);
+            scrollG.SetColumnSpan(c, 2);
+            scrollG.RowCount++;
+        }
         _numScrollSpeed = new NumericStepper { Minimum = 0.5m, Maximum = 8m, Increment = 0.5m, Width = 118, Height = 32 };
         _numScrollSpeed.ValueChanged += (_, _) => OnDesignNumericChanged();
-        AddRow(scrollG, "Закреплённые:", _txtScrollPinned);
         AddRow(scrollG, "Скорость, px/кадр:", _numScrollSpeed);
+        _lblScrollInfo = new Label
+        {
+            AutoSize = true, MaximumSize = new Size(300, 0), ForeColor = UITheme.Text,
+            Font = new Font("Segoe UI", 8.5f), Margin = new Padding(3, 6, 3, 6),
+        };
+        AddScrollWide(_lblScrollInfo);
+        AddScrollWide(new Label
+        {
+            AutoSize = true, MaximumSize = new Size(300, 0), ForeColor = UITheme.TextDim,
+            Font = new Font("Segoe UI", 8.5f), Margin = new Padding(3, 0, 3, 8),
+            Text = "Колонка листается сама, только если валют в ней больше, чем строк помещается. " +
+                   "Включается галочкой «Скролл» у колонки на вкладке «Валюты» (в режиме «Авто» — всегда).",
+        });
+        _chkScroll = new CheckBox { Text = "Одна колонка: верхние стоят, остальные листаются", AutoSize = true, MaximumSize = new Size(300, 0), Margin = new Padding(3, 3, 3, 6) };
+        _chkScroll.CheckedChanged += (_, _) => OnDesignNumericChanged();
+        AddScrollWide(_chkScroll);
+        _txtScrollPinned = new TextBox { Width = 150 };
+        _txtScrollPinned.TextChanged += (_, _) => OnDesignNumericChanged();
+        AddRow(scrollG, "Стоят на месте:", _txtScrollPinned);
         grpScroll.Controls.Add(scrollG);
 
         // ── Заставка с логотипом (GIF) ────────────────────────────────────────
@@ -1465,7 +1509,8 @@ internal sealed class SettingsForm : Form
     {
         _numImgX.Enabled = _numImgY.Enabled = _numImgW.Enabled = _numImgH.Enabled =
             _chkImageOnTop.Enabled = _chkImageSharp.Enabled = _chkImageBg.Enabled = _chkImage.Checked;
-        _txtScrollPinned.Enabled = _numScrollSpeed.Enabled = _chkScroll.Checked;
+        _txtScrollPinned.Enabled = _chkScroll.Checked;
+        UpdateScrollInfo();
         _numSplashPeriod.Enabled = _numSplashDuration.Enabled = _chkSplash.Checked;
     }
 
@@ -1475,15 +1520,15 @@ internal sealed class SettingsForm : Form
     /// </summary>
     private void LoadOverlayImage()
     {
-        using var dlg = new OpenFileDialog
-        {
-            Title = "Картинка или QR-код для табло",
-            Filter = "Изображения|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.svg|Все файлы|*.*",
-        };
-        if (dlg.ShowDialog(this) != DialogResult.OK) return;
-
         try
         {
+            using var dlg = new OpenFileDialog
+            {
+                Title = "Картинка или QR-код для табло",
+                Filter = "Изображения|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.svg|Все файлы|*.*",
+            };
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
             var ext = Path.GetExtension(dlg.FileName).ToLowerInvariant();
             var rel = $"content/points/{_cfg.ActivePointId}/images/overlay{ext}";
             var dest = Path.Combine(AppContext.BaseDirectory, rel.Replace('/', Path.DirectorySeparatorChar));
@@ -1729,28 +1774,21 @@ internal sealed class SettingsForm : Form
             return;
         }
         SetPreviewStatus("Курсы загружены", false);
+        if (_chkAutoCodes.Checked) { FillAutoCodes(); UpdateScrollInfo(); }
         await RenderPreviewAsync(silent: false);
     }
 
-    private static readonly string[] PriorityCodes = ["USD", "EUR", "RUB", "CNY", "GBP"];
     private const int MinAutoRowH = 14;   // below this the rows are unreadable on an LED board
 
-    /// <summary>USD, EUR, RUB, CNY, GBP first (when the point has them), the rest alphabetically; gold bars skipped.</summary>
-    private static List<string> OrderCodes(IEnumerable<string> codes)
-    {
-        var set = codes.Select(c => c.Trim().ToUpperInvariant())
-            .Where(c => c.Length > 0 && !c.StartsWith("GOLD", StringComparison.Ordinal))
-            .Distinct().ToList();
-        return PriorityCodes.Where(set.Contains)
-            .Concat(set.Except(PriorityCodes).OrderBy(c => c, StringComparer.Ordinal)).ToList();
-    }
+    /// <summary>USD, EUR, RUB, CNY first (when the point has them), the rest alphabetically; gold bars skipped.</summary>
+    private static List<string> OrderCodes(IEnumerable<string> codes) => Services.CurrencyOrder.Order(codes);
 
     /// <summary>
     /// One click: pull the point's rates from the API, take every currency the point has
-    /// (USD EUR RUB CNY GBP first, then A→Z), pick the number of columns that keeps rows readable
-    /// and spread logo/headers/rows/fonts over the board.
+    /// (USD EUR RUB CNY first, then A→Z), pick the number of columns that keeps rows readable
+    /// and spread logo/headers/rows/fonts over the board. The point stays in «Авто» mode afterwards.
     /// </summary>
-    private async Task AutoArrangeFromPointAsync()
+    private async Task AutoArrangeFromPointAsync(bool quiet = false)
     {
         PullDisplay();
         SetPreviewStatus("Запрос курсов…", false);
@@ -1761,7 +1799,8 @@ internal sealed class SettingsForm : Form
         if (codes.Count == 0)
         {
             SetPreviewStatus("Нет курсов", true);
-            MessageBox.Show(this, err ?? "В rates.json точки нет валют.", "Курсы точки", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!quiet)
+                MessageBox.Show(this, err ?? "В rates.json точки нет валют.", "Курсы точки", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -1772,11 +1811,7 @@ internal sealed class SettingsForm : Form
         bool wantImage = _cfg.ColumnImage.Any(x => x);      // a picture / QR column stays, placed last
         bool userScroll = _cfg.ColumnScroll.Any(x => x);
 
-        List<List<string>> Split(List<string> list, int cols)
-        {
-            int rows = (list.Count + cols - 1) / cols;      // column-major: top currencies in the first column
-            return Enumerable.Range(0, cols).Select(c => list.Skip(c * rows).Take(rows).ToList()).ToList();
-        }
+        List<List<string>> Split(List<string> list, int cols) => Services.CurrencyOrder.Split(list, cols);
 
         void Apply(int cols, bool scroll)
         {
@@ -1821,16 +1856,21 @@ internal sealed class SettingsForm : Form
             _chkColScroll[i].Checked = _cfg.ColumnScroll.ElementAtOrDefault(i);
             _chkColImage[i].Checked = _cfg.ColumnImage.ElementAtOrDefault(i);
         }
+        _cfg.AutoCodes = true;
+        _cfg.NeedsArrange = false;
+        _chkAutoCodes.Checked = true;
         _suppressSync = false;
         SyncDesignNumericsFromConfig();
         SyncColumnXFromConfig();
         if (wantImage) SnapImageToColumn(_cfg.ColumnCount - 1);
+        UpdateScrollInfo();
+        MarkDirty();
 
         string note = "";
         if (scrolled && !userScroll) note += " Валют много — колонки прокручиваются (галочки «Скролл» стоят в каждой колонке).";
         if (err != null) note += " API недоступен — взяты последние сохранённые курсы.";
         SetPreviewStatus($"{n} валют, {_cfg.ColumnCount} кол.", false);
-        if (note.Length > 0)
+        if (note.Length > 0 && !quiet)
             MessageBox.Show(this, $"Валюты: {string.Join(" ", codes)}.{note}", "Курсы точки", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
         await RenderPreviewAsync(silent: false);
@@ -1870,16 +1910,39 @@ internal sealed class SettingsForm : Form
             _suppressSync = true;
             for (int k = 0; k < MaxColumns; k++) if (k != idx) _chkColImage[k].Checked = false;
             _suppressSync = false;
-            if (string.IsNullOrWhiteSpace(_cfg.ImageFile)) LoadOverlayImage();
-            if (string.IsNullOrWhiteSpace(_cfg.ImageFile))
-            {
-                _suppressSync = true; _chkColImage[idx].Checked = false; _suppressSync = false;
-                return;
-            }
+            // No own picture yet: the app-download QR is put in by itself («Загрузить картинку» replaces it).
+            if (!HasOwnOverlayImage()) UseDefaultQr(idx);
             SnapImageToColumn(idx);
         }
+        if (_chkAutoCodes.Checked) FillAutoCodes();
+        UpdateScrollInfo();
         MarkDirty();
         ScheduleLivePreview();
+    }
+
+    private const string DefaultQr = "content/common/qr-app.png";          // только QR
+    private const string DefaultQrTall = "content/common/qr-app-tall.png"; // «Скачайте приложение» + QR + AppStore/Android
+
+    /// <summary>The point has a picture of its own (loaded by the user) that still exists on disk.</summary>
+    private bool HasOwnOverlayImage()
+    {
+        var f = _cfg.ImageFile?.Replace('\\', '/') ?? "";
+        if (f.Length == 0 || f is DefaultQr or DefaultQrTall) return false;
+        var full = Path.IsPathRooted(f) ? f : Path.Combine(AppContext.BaseDirectory, f.Replace('/', Path.DirectorySeparatorChar));
+        return File.Exists(full);
+    }
+
+    /// <summary>App-download QR for column <paramref name="idx"/>: the tall variant for a tall column, plain QR otherwise.</summary>
+    private void UseDefaultQr(int idx)
+    {
+        int cnt = Math.Clamp((int)_numColumnCount.Value, 1, MaxColumns);
+        int colW = Math.Max(1, (int)_numW.Value / cnt);
+        int h = (int)_numH.Value;
+        bool tall = h >= colW * 1.2;
+        _cfg.ImageFile = tall ? DefaultQrTall : DefaultQr;
+        _cfg.ImageSharp = !tall;   // pure QR: crisp modules; the tall card has text — smooth scaling
+        _cfg.ImageEnabled = true;
+        SyncDesignNumericsFromConfig();
     }
 
     private void SetPreviewStatus(string text, bool error)
@@ -2786,10 +2849,168 @@ internal sealed class SettingsForm : Form
     {
         if (_populatingForm) return;
         _populatingForm = true;
-        try { PopulateFormCore(); }
+        try
+        {
+            PopulateFormCore();
+            _chkAutoCodes.Checked = _cfg.AutoCodes;
+            // «Авто»: the lists show what the board will show — the point's current currencies.
+            if (_cfg.AutoCodes) FillAutoCodes();
+        }
         finally { _populatingForm = false; }
         UpdateBoardChips();
+        UpdateScrollInfo();
         SetDirty(_assignmentChanged);
+
+        // A point added automatically from the API: lay it out on first open.
+        if (_cfg.NeedsArrange)
+        {
+            _pendingArrange = true;
+            if (IsHandleCreated && Visible) BeginInvoke(RunPendingArrange);
+        }
+    }
+
+    private async void RunPendingArrange()
+    {
+        if (!_pendingArrange) return;
+        _pendingArrange = false;
+        try { await AutoArrangeFromPointAsync(quiet: true); }
+        catch (Exception ex) { SetPreviewStatus("Раскидка: " + ex.Message, true); }
+    }
+
+    // ─── Auto currencies («Авто») ─────────────────────────────────────────────
+
+    private void OnAutoCodesToggled()
+    {
+        if (_suppressSync || _populatingForm) return;
+        _cfg.AutoCodes = _chkAutoCodes.Checked;
+        if (_cfg.AutoCodes) FillAutoCodes();
+        UpdateScrollInfo();
+        MarkDirty();
+        ScheduleLivePreview();
+    }
+
+    /// <summary>Manual edit of a column list: the lists are the user's now.</summary>
+    private void TurnOffAutoCodes()
+    {
+        if (!_chkAutoCodes.Checked) return;
+        _suppressSync = true;
+        _chkAutoCodes.Checked = false;
+        _suppressSync = false;
+        _cfg.AutoCodes = false;
+        SetPreviewStatus("«Авто» выключено — список валют правится вручную", false);
+    }
+
+    /// <summary>
+    /// Fills the column lists from the point's rates.json the same way the composer does in «Авто» mode
+    /// (USD EUR RUB CNY first, then A→Z, column-major over the non-QR columns). Columns that cannot fit
+    /// their share get «Скролл».
+    /// </summary>
+    private void FillAutoCodes()
+    {
+        var codes = OrderCodes(RatesApiClient.ReadCodes(_cfg.ActivePointId));
+        if (codes.Count == 0)
+        {
+            SetPreviewStatus("Нет курсов точки — нажмите «Загрузить курсы из API»", true);
+            return;
+        }
+        int count = Math.Clamp((int)_numColumnCount.Value, 1, MaxColumns);
+        var targets = Enumerable.Range(0, count).Where(i => !_chkColImage[i].Checked).ToList();
+        if (targets.Count == 0) return;
+
+        var parts = Services.CurrencyOrder.Split(codes, targets.Count);
+        int vis = VisibleRows();
+        bool prev = _suppressSync;
+        _suppressSync = true;
+        for (int i = 0; i < MaxColumns; i++)
+        {
+            int k = targets.IndexOf(i);
+            if (i >= count) continue;
+            if (k < 0) { _lstColumns[i].Items.Clear(); continue; }   // the QR column holds no currencies
+            _lstColumns[i].BeginUpdate();
+            _lstColumns[i].Items.Clear();
+            foreach (var code in parts[k]) _lstColumns[i].Items.Add(FormatCurrency(code));
+            _lstColumns[i].EndUpdate();
+            if (parts[k].Count > vis) _chkColScroll[i].Checked = true;
+        }
+        _suppressSync = prev;
+        PullCurrencies();
+        _cfg.AutoCodes = true;
+    }
+
+    /// <summary>Rows that fit under the header with the current geometry.</summary>
+    private int VisibleRows()
+    {
+        int h = _numH != null ? (int)_numH.Value : _cfg.CanvasHeight;
+        return Math.Max(1, (h - _cfg.RowsStartY) / Math.Max(1, _cfg.RowH));
+    }
+
+    /// <summary>Spells out per column what will scroll — on the column cards and in «Дизайн → Прокрутка валют».</summary>
+    private void UpdateScrollInfo()
+    {
+        if (_lblScrollInfo == null || _chkScroll == null || _lstColumns[0] == null || _numColumnCount == null) return;
+        int count = Math.Clamp((int)_numColumnCount.Value, 1, MaxColumns);
+        int vis = VisibleRows();
+        bool auto = _chkAutoCodes?.Checked == true;
+        var lines = new List<string> { $"Помещается строк: {vis}" };
+        bool anyColScroll = false;
+        for (int i = 0; i < MaxColumns; i++)
+        {
+            string title = $"Колонка {i + 1}";
+            if (i < count)
+            {
+                int n = _lstColumns[i].Items.Count;
+                bool img = _chkColImage[i].Checked;
+                bool scroll = (_chkColScroll[i].Checked || auto) && n > vis;
+                anyColScroll |= scroll;
+                string state = img ? "QR / картинка"
+                    : n <= vis ? $"{n} вал. — все видны"
+                    : scroll ? $"{n} вал. — листается"
+                    : $"{n} вал. — не влезут {n - vis} (включите «Скролл»)";
+                lines.Add($"{title}: {state}");
+                if (!img) title += n > vis ? $"  ·  {n} / видно {vis}" : $"  ·  {n}";
+            }
+            if (_grpColumns[i] != null && _grpColumns[i].Text != title) { _grpColumns[i].Text = title; _grpColumns[i].Invalidate(); }
+        }
+        if (_chkScroll.Checked && (count > 1 || anyColScroll || Enumerable.Range(0, count).Any(i => _chkColImage[i].Checked)))
+            lines.Add("«Одна колонка: верхние стоят» сейчас не действует — она работает только при одной колонке без скролла и QR.");
+        _lblScrollInfo.Text = string.Join(Environment.NewLine, lines);
+    }
+
+    // ─── Points from the API ──────────────────────────────────────────────────
+
+    /// <summary>Registers points the API has and this install does not, then refreshes the «Точка» list.</summary>
+    private async Task SyncPointsAsync()
+    {
+        if (_pointSyncRunning) return;
+        _pointSyncRunning = true;
+        try
+        {
+            var added = await PointRegistry.SyncFromApiAsync(_cfg.RatesApiUrl);
+            RefreshPointList();
+            if (added.Count > 0 && !_dirty)
+            {
+                _lblSaveState.ForeColor = UITheme.Accent;
+                _lblSaveState.Text = "＋ Новые точки из API: " + string.Join(", ", added);
+            }
+        }
+        catch { /* offline — the list stays as it is */ }
+        finally { _pointSyncRunning = false; }
+    }
+
+    private void RefreshPointList()
+    {
+        var points = AppSettingsManager.GetAvailablePoints();
+        if (points.SequenceEqual(_cmbPoint.Items.Cast<object>().Select(o => o.ToString() ?? ""))) return;
+        _revertingPoint = true;
+        try
+        {
+            _cmbPoint.BeginUpdate();
+            _cmbPoint.Items.Clear();
+            _cmbPoint.Items.AddRange(points);
+            _cmbPoint.SelectedItem = _cfg.ActivePointId;
+            _cmbPoint.EndUpdate();
+        }
+        finally { _revertingPoint = false; }
     }
 
     // ─── Two boards ───────────────────────────────────────────────────────────
